@@ -1664,15 +1664,16 @@ async def get_user(user_id: str):
 
 
 @app.get("/api/user/{user_id}/stats")
-async def get_user_stats(user_id: str):
+async def get_user_stats(user_id: str, range: Optional[str] = "all"):
     """
     Returns play event data for dashboard:
-    total_songs, total_hours, top_genres, top_artists, heatmap, dynamic taste profile
+    total_songs, total_hours, top_genres, top_artists, heatmap, dynamic taste profile.
+    Paginates play_events past Supabase PostgREST 1000-row limit and supports time ranges
+    (default: 'all' so total counts never freeze at 1000 or decrease over time).
     """
     client = get_supabase_client()
     now = datetime.now(IST)
     from datetime import timedelta
-    cutoff = (now - timedelta(days=30)).isoformat()
 
     # Resolve UUID if user_id was passed as username
     actual_uid = user_id
@@ -1684,22 +1685,54 @@ async def get_user_stats(user_id: str):
     except Exception:
         pass
 
+    clean_range = (range or "all").strip().lower()
+    cutoff = None
+    if clean_range in ("30d", "month", "last30", "last_30_days"):
+        cutoff = (now - timedelta(days=30)).isoformat()
+    elif clean_range in ("7d", "week", "last7", "last_7_days"):
+        cutoff = (now - timedelta(days=7)).isoformat()
+
+    events = []
+    page = 0
+    page_size = 1000
     try:
-        res = client.table("play_events")\
-            .select("id, song_id, played_at, hour_of_day, day_of_week, genre, songs(duration, artist)")\
-            .eq("user_id", actual_uid)\
-            .gte("played_at", cutoff)\
-            .execute()
-        events = res.data or []
+        while True:
+            q = client.table("play_events")\
+                .select("id, song_id, played_at, hour_of_day, day_of_week, genre, songs(duration, artist)")\
+                .eq("user_id", actual_uid)\
+                .order("played_at", desc=True)\
+                .range(page * page_size, (page + 1) * page_size - 1)
+            if cutoff:
+                q = q.gte("played_at", cutoff)
+            res = q.execute()
+            data = res.data or []
+            events.extend(data)
+            if len(data) < page_size:
+                break
+            page += 1
+            if page >= 50:  # Safety guard: up to 50,000 events
+                break
     except Exception as e:
         print(f"Stats join query error: {e}")
+        events = []
+        page = 0
         try:
-            res = client.table("play_events")\
-                .select("*")\
-                .eq("user_id", actual_uid)\
-                .gte("played_at", cutoff)\
-                .execute()
-            events = res.data or []
+            while True:
+                q = client.table("play_events")\
+                    .select("*")\
+                    .eq("user_id", actual_uid)\
+                    .order("played_at", desc=True)\
+                    .range(page * page_size, (page + 1) * page_size - 1)
+                if cutoff:
+                    q = q.gte("played_at", cutoff)
+                res = q.execute()
+                data = res.data or []
+                events.extend(data)
+                if len(data) < page_size:
+                    break
+                page += 1
+                if page >= 50:
+                    break
         except Exception as e2:
             print(f"Stats fallback query error: {e2}")
             events = []
@@ -1776,6 +1809,7 @@ async def get_user_stats(user_id: str):
         "top_artists": top_artists,
         "heatmap": heatmap,
         "taste_profile": taste_profile,
+        "time_range": clean_range,
     }
 
 
