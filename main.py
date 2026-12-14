@@ -1357,8 +1357,8 @@ async def record_play_event(
             try:
                 session_key = f"beats:session:{event.user_id}"
                 await r.lpush(session_key, actual_song_id)
-                await r.expire(session_key, 3600)
-                await r.ltrim(session_key, 0, 29)
+                await r.expire(session_key, 86400)
+                await r.ltrim(session_key, 0, 199)
             except Exception as sess_err:
                 print(f"Session history push notice: {sess_err}")
 
@@ -1437,15 +1437,25 @@ async def get_recommendations(
             actual_user_id = name_res.data[0]["id"]
             user_res = name_res
 
-    # Cache check (per user per time block & hour)
+    # Cache check (per user per time block & hour) with anti-fatigue session invalidation
     cache_key = f"beats:recs:{actual_user_id}:{time_block['key']}:{now.hour}"
     if r:
         try:
             cached = await r.get(cache_key)
             if cached:
                 data = json.loads(cached)
-                data["cached"] = True
-                return data
+                # Check if recent session plays invalidate cached recommendations
+                session_key = f"beats:session:{actual_user_id}"
+                sess_played = await r.lrange(session_key, 0, 20)
+                sess_set = {
+                    (x.decode("utf-8", errors="ignore") if isinstance(x, (bytes, bytearray)) else str(x)).strip()
+                    for x in (sess_played or [])
+                }
+                sess_set.discard("")
+                cached_ids = {str(s.get("id")) for s in data.get("songs", [])}
+                if not (sess_set & cached_ids):
+                    data["cached"] = True
+                    return data
         except Exception:
             pass
 
@@ -1481,10 +1491,10 @@ async def get_recommendations(
         "block_description": time_block["description"],
     }
 
-    # Short 3-minute cache for dynamic variety and zero-delay performance
+    # Short 90-second cache for dynamic variety and zero-delay performance
     if r:
         try:
-            await r.set(cache_key, json.dumps(result), ex=180)
+            await r.set(cache_key, json.dumps(result), ex=90)
         except Exception:
             pass
     return result
@@ -1534,7 +1544,8 @@ async def get_radio(
             session_played = await r.lrange(session_key, 0, -1)
             if session_played:
                 for sp in session_played:
-                    sp_clean = str(sp).strip()
+                    sp_str = sp.decode("utf-8", errors="ignore") if isinstance(sp, (bytes, bytearray)) else str(sp)
+                    sp_clean = sp_str.strip()
                     if sp_clean and sp_clean not in exclude_ids:
                         exclude_ids.append(sp_clean)
         except Exception as se_err:
@@ -1552,16 +1563,6 @@ async def get_radio(
                 pass
 
     effective_target_lang = normalize_language(target_lang) or "mix"
-
-    # Radio response cache check (fast 5ms return for identical seeds and language)
-    radio_cache_key = f"beats:radio:{actual_song_id}:{effective_target_lang}:{actual_user_id}:{limit}"
-    if r and not exclude_ids:
-        try:
-            cached_radio = await r.get(radio_cache_key)
-            if cached_radio:
-                return json.loads(cached_radio)
-        except Exception:
-            pass
 
     try:
         songs = await radio_recs(
@@ -1599,12 +1600,6 @@ async def get_radio(
         "time_block": time_block["key"],
         "block_name": time_block["name"],
     }
-
-    if r and songs and not exclude_ids:
-        try:
-            await r.set(radio_cache_key, json.dumps(result), ex=600)
-        except Exception:
-            pass
 
     return result
 

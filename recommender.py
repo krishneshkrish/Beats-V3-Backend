@@ -68,6 +68,8 @@ from saavn_resolver import (
     infer_song_features,
     similarity_score,
     apply_energy_arc,
+    get_canonical_title,
+    get_primary_artist,
 )
 
 
@@ -82,7 +84,7 @@ async def rule_based_recs(
     """
     Enhanced AI Recommendation Engine:
     Combines user taste profiling, artist affinity mining, time-of-day acoustic mood flow,
-    and cross-genre trending discovery with anti-fatigue filtering.
+    and cross-genre trending discovery with anti-fatigue filtering and artist diversity caps.
     """
     if now is None:
         now = datetime.now(IST)
@@ -94,20 +96,28 @@ async def rule_based_recs(
     favorite_artists = []
     favorite_genres = []
     recent_played_ids = set()
+    seen_titles = set()
 
-    # 1. Mine user's listening profile from recent play events
+    # 1. Mine user's listening profile from recent play events (up to 150 events)
     try:
         history = supabase.table("play_events")\
-            .select("song_id, genre, hour_of_day, completed")\
+            .select("song_id, genre, hour_of_day, completed, songs(title)")\
             .eq("user_id", user_id)\
             .order("played_at", desc=True)\
-            .limit(100)\
+            .limit(150)\
             .execute()
 
         events = history.data or []
         if events:
-            # Robust anti-fatigue filtering (exclude last 50 played tracks regardless of completion status)
-            recent_played_ids = {e["song_id"] for e in events[:50] if e.get("song_id")}
+            for e in events:
+                sid = e.get("song_id")
+                if sid:
+                    recent_played_ids.add(str(sid))
+                s_obj = e.get("songs")
+                if isinstance(s_obj, dict):
+                    c = get_canonical_title(s_obj.get("title"))
+                    if c:
+                        seen_titles.add(c)
 
             # Genre weighting (completed events give 2x weight)
             genre_weights = Counter()
@@ -119,13 +129,43 @@ async def rule_based_recs(
             favorite_genres = [g for g, _ in genre_weights.most_common(3)]
 
             # Fetch artist affinity for completed tracks
-            sample_song_ids = [e["song_id"] for e in events if e.get("completed") and is_valid_uuid(e.get("song_id"))][:25]
+            sample_song_ids = [e["song_id"] for e in events if e.get("completed") and is_valid_uuid(e.get("song_id"))][:35]
             if sample_song_ids:
                 s_res = supabase.table("songs").select("artist").in_("id", sample_song_ids).execute()
-                artist_counts = Counter(s.get("artist") for s in (s_res.data or []) if s.get("artist"))
-                favorite_artists = [a for a, _ in artist_counts.most_common(4)]
+                artist_counts_raw = Counter(s.get("artist") for s in (s_res.data or []) if s.get("artist"))
+                favorite_artists = [a for a, _ in artist_counts_raw.most_common(4)]
     except Exception as e:
         print(f"Taste profile mining notice for {user_id}: {e}")
+
+    # Session context (Redis) anti-fatigue
+    if redis:
+        try:
+            sess_users = [user_id] if user_id and user_id not in ["guest", "anonymous"] else [user_id, "guest"]
+            for u in sess_users:
+                if not u:
+                    continue
+                session_key = f"beats:session:{u}"
+                session_played = await redis.lrange(session_key, 0, -1)
+                for sp in (session_played or []):
+                    sp_str = sp.decode("utf-8", errors="ignore") if isinstance(sp, (bytes, bytearray)) else str(sp)
+                    sp_clean = sp_str.strip()
+                    if sp_clean:
+                        recent_played_ids.add(sp_clean)
+        except Exception as sess_err:
+            print(f"Session history read notice: {sess_err}")
+
+    # Pre-resolve titles of recent played IDs to ensure canonical matching blocks duplicate UUIDs
+    if recent_played_ids and len(seen_titles) < len(recent_played_ids):
+        try:
+            valid_ids = [x for x in recent_played_ids if is_valid_uuid(x)]
+            if valid_ids:
+                s_titles = supabase.table("songs").select("title").in_("id", valid_ids[:100]).execute()
+                for r in (s_titles.data or []):
+                    c = get_canonical_title(r.get("title"))
+                    if c:
+                        seen_titles.add(c)
+        except Exception:
+            pass
 
     # Combine user's mined genres with current time-block atmosphere
     blended_genres = []
@@ -136,9 +176,36 @@ async def rule_based_recs(
     import random
     recommended = []
     seen_ids = set(recent_played_ids)
+    artist_tracker = Counter()
 
-    # 2. Tier 1: User's Favorite Artist Tracks (Personal Anchor - ~35%)
-    artist_quota = max(3, int(limit * 0.35))
+    def can_recommend(s: dict) -> bool:
+        sid = str(s.get("id") or "")
+        if not sid or sid in seen_ids:
+            return False
+        canon = get_canonical_title(s.get("title") or "")
+        if not canon or canon in seen_titles:
+            return False
+        art = get_primary_artist(s)
+        if art and artist_tracker[art] >= 2:
+            return False
+        return True
+
+    def add_recommendation(s: dict) -> bool:
+        if not can_recommend(s):
+            return False
+        sid = str(s.get("id") or "")
+        canon = get_canonical_title(s.get("title") or "")
+        art = get_primary_artist(s)
+        seen_ids.add(sid)
+        if canon:
+            seen_titles.add(canon)
+        if art:
+            artist_tracker[art] += 1
+        recommended.append(s)
+        return True
+
+    # 2. Tier 1: User's Favorite Artist Tracks (Personal Anchor - ~25%, max 2 per artist)
+    artist_quota = max(2, int(limit * 0.25))
     if favorite_artists:
         for artist in favorite_artists:
             try:
@@ -147,14 +214,12 @@ async def rule_based_recs(
                     .eq("status", "available")\
                     .ilike("artist", f"%{artist[:20]}%")\
                     .order("play_count", desc=True)\
-                    .limit(20)\
+                    .limit(40)\
                     .execute()
                 a_songs = a_res.data or []
                 random.shuffle(a_songs)
                 for s in a_songs:
-                    if s["id"] not in seen_ids:
-                        seen_ids.add(s["id"])
-                        recommended.append(s)
+                    add_recommendation(s)
                     if len(recommended) >= artist_quota:
                         break
             except Exception:
@@ -162,43 +227,53 @@ async def rule_based_recs(
             if len(recommended) >= artist_quota:
                 break
 
-    # 3. Tier 2: Time-of-Day Acoustic Mood Flow (~40%)
-    mood_quota = max(4, int(limit * 0.40))
+    # 3. Tier 2: Time-of-Day Acoustic Mood Flow (~45%) with dynamic offset rotation
+    mood_quota = max(4, int(limit * 0.45))
     target_genres = blended_genres[:3]
     try:
+        rand_offset = random.randint(0, 100)
         mood_res = supabase.table("songs")\
             .select("*")\
             .eq("status", "available")\
             .in_("genre", target_genres)\
             .order("play_count", desc=True)\
-            .limit(60)\
+            .range(rand_offset, rand_offset + 80)\
             .execute()
         m_songs = mood_res.data or []
-        # Dynamic variety: shuffle candidate pool to avoid static top-list looping
         random.shuffle(m_songs)
         for s in m_songs:
-            if s["id"] not in seen_ids:
-                seen_ids.add(s["id"])
-                recommended.append(s)
+            add_recommendation(s)
             if len(recommended) >= (artist_quota + mood_quota):
                 break
     except Exception as e:
         print(f"Mood query error: {e}")
 
-    # 4. Tier 3: Cross-Genre Trending Discovery (~25%)
+    # 4. Tier 3: Cross-Genre Trending Discovery & New Additions (~30%)
     try:
+        rand_t_offset = random.randint(0, 100)
         trending_res = supabase.table("songs")\
             .select("*")\
             .eq("status", "available")\
             .order("play_count", desc=True)\
-            .limit(80)\
+            .range(rand_t_offset, rand_t_offset + 80)\
             .execute()
         t_songs = trending_res.data or []
+        # Pull recently added songs for freshness
+        try:
+            recent_res = supabase.table("songs")\
+                .select("*")\
+                .eq("status", "available")\
+                .order("scraped_at", desc=True)\
+                .limit(40)\
+                .execute()
+            if recent_res.data:
+                t_songs.extend(recent_res.data)
+        except Exception:
+            pass
+
         random.shuffle(t_songs)
         for s in t_songs:
-            if s["id"] not in seen_ids:
-                seen_ids.add(s["id"])
-                recommended.append(s)
+            add_recommendation(s)
             if len(recommended) >= limit:
                 break
     except Exception as e:
@@ -207,17 +282,16 @@ async def rule_based_recs(
     # 5. Fallback backfill if database has limited filtered songs
     if len(recommended) < limit:
         try:
+            rand_fb_offset = random.randint(0, 80)
             all_res = supabase.table("songs")\
                 .select("*")\
                 .eq("status", "available")\
-                .limit(limit * 3)\
+                .range(rand_fb_offset, rand_fb_offset + limit * 4)\
                 .execute()
             all_songs = all_res.data or []
             random.shuffle(all_songs)
             for s in all_songs:
-                if s["id"] not in seen_ids:
-                    seen_ids.add(s["id"])
-                    recommended.append(s)
+                add_recommendation(s)
                 if len(recommended) >= limit:
                     break
         except Exception:
@@ -358,15 +432,55 @@ async def ml_recs(
 
     # 2. Mine user listening history & preferences
     history = supabase.table("play_events")\
-        .select("song_id, genre, completed")\
+        .select("song_id, genre, completed, songs(title)")\
         .eq("user_id", user_id)\
         .order("played_at", desc=True)\
-        .limit(100)\
+        .limit(150)\
         .execute()
     events = history.data or []
 
-    # Anti-fatigue filtering (songs listened to recently)
-    recent_played_ids = {e["song_id"] for e in events[:50] if e.get("song_id")}
+    # Anti-fatigue filtering (both song IDs & canonical titles)
+    recent_played_ids = set()
+    seen_titles = set()
+    for e in events:
+        sid = e.get("song_id")
+        if sid:
+            recent_played_ids.add(str(sid))
+        s_obj = e.get("songs")
+        if isinstance(s_obj, dict):
+            c = get_canonical_title(s_obj.get("title"))
+            if c:
+                seen_titles.add(c)
+
+    # Session context (Redis) anti-fatigue
+    if redis:
+        try:
+            sess_users = [user_id] if user_id and user_id not in ["guest", "anonymous"] else [user_id, "guest"]
+            for u in sess_users:
+                if not u:
+                    continue
+                session_key = f"beats:session:{u}"
+                session_played = await redis.lrange(session_key, 0, -1)
+                for sp in (session_played or []):
+                    sp_str = sp.decode("utf-8", errors="ignore") if isinstance(sp, (bytes, bytearray)) else str(sp)
+                    sp_clean = sp_str.strip()
+                    if sp_clean:
+                        recent_played_ids.add(sp_clean)
+        except Exception as sess_err:
+            print(f"ML session history read notice: {sess_err}")
+
+    # Pre-resolve titles of recent played IDs
+    if recent_played_ids and len(seen_titles) < len(recent_played_ids):
+        try:
+            valid_ids = [x for x in recent_played_ids if is_valid_uuid(x)]
+            if valid_ids:
+                s_titles = supabase.table("songs").select("title").in_("id", valid_ids[:100]).execute()
+                for r in (s_titles.data or []):
+                    c = get_canonical_title(r.get("title"))
+                    if c:
+                        seen_titles.add(c)
+        except Exception:
+            pass
 
     # Mine favorite artists from history
     favorite_artists = set()
@@ -396,6 +510,15 @@ async def ml_recs(
     # 3. Dynamic multi-tier candidate pool: favorite artists + top genres + global trending
     candidates_dict = {}
 
+    def is_candidate_unseen(s: dict) -> bool:
+        sid = str(s.get("id") or "")
+        if not sid or sid in recent_played_ids:
+            return False
+        canon = get_canonical_title(s.get("title") or "")
+        if not canon or canon in seen_titles:
+            return False
+        return True
+
     # Tier 1: Songs from user's favorite artists
     for artist_name in list(favorite_artists)[:6]:
         try:
@@ -404,40 +527,42 @@ async def ml_recs(
                 .eq("status", "available")\
                 .ilike("artist", f"%{artist_name}%")\
                 .order("play_count", desc=True)\
-                .limit(15)\
+                .limit(25)\
                 .execute()
             for s in (a_songs.data or []):
-                if s["id"] not in recent_played_ids and s["id"] not in candidates_dict:
+                if is_candidate_unseen(s) and s["id"] not in candidates_dict:
                     candidates_dict[s["id"]] = s
         except Exception:
             pass
 
-    # Tier 2: Top songs from user's preferred genres
+    # Tier 2: Top songs from user's preferred genres with dynamic offset
     for g in top_user_genres:
         try:
+            g_offset = random.randint(0, 60)
             g_songs = supabase.table("songs")\
                 .select("id, title, artist, genre, play_count, search_count")\
                 .eq("status", "available")\
                 .eq("genre", g)\
                 .order("play_count", desc=True)\
-                .limit(30)\
+                .range(g_offset, g_offset + 40)\
                 .execute()
             for s in (g_songs.data or []):
-                if s["id"] not in recent_played_ids and s["id"] not in candidates_dict:
+                if is_candidate_unseen(s) and s["id"] not in candidates_dict:
                     candidates_dict[s["id"]] = s
         except Exception:
             pass
 
-    # Tier 3: Global popular discovery backfill
+    # Tier 3: Global popular discovery & fresh additions backfill
     try:
+        pop_offset = random.randint(0, 80)
         all_pop = supabase.table("songs")\
             .select("id, title, artist, genre, play_count, search_count")\
             .eq("status", "available")\
             .order("play_count", desc=True)\
-            .limit(80)\
+            .range(pop_offset, pop_offset + 80)\
             .execute()
         for s in (all_pop.data or []):
-            if s["id"] not in recent_played_ids and s["id"] not in candidates_dict:
+            if is_candidate_unseen(s) and s["id"] not in candidates_dict:
                 candidates_dict[s["id"]] = s
     except Exception:
         pass
@@ -478,7 +603,7 @@ async def ml_recs(
             X[col] = 0
     X = X[feature_cols].fillna(0)
 
-    # 5. Predict probabilities + apply artist affinity boost
+    # 5. Predict probabilities + apply artist affinity boost + exploration jitter
     base_scores = model.predict_proba(X)[:, 1]
     final_scores = []
     for idx, song in enumerate(candidates_list):
@@ -486,10 +611,24 @@ async def ml_recs(
         s_artist = (song.get("artist") or "").lower()
         if any(fa in s_artist for fa in favorite_artists):
             score += 0.35
+        # Exploration jitter (-0.05 to +0.05) to ensure fresh rotation on every visit
+        score += random.uniform(-0.05, 0.05)
         final_scores.append(score)
 
-    top_idx = np.argsort(final_scores)[::-1][:limit]
-    top_ids = [candidates_list[i]["id"] for i in top_idx]
+    # Diversity constraint: Max 2 songs per primary artist
+    ordered_indices = np.argsort(final_scores)[::-1]
+    top_ids = []
+    artist_sel_counts = Counter()
+    for i in ordered_indices:
+        cand = candidates_list[i]
+        art = get_primary_artist(cand)
+        if art and artist_sel_counts[art] >= 2:
+            continue
+        top_ids.append(cand["id"])
+        if art:
+            artist_sel_counts[art] += 1
+        if len(top_ids) >= limit:
+            break
 
     # 6. Fetch full song details and preserve rank ordering
     res = supabase.table("songs")\
